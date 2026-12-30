@@ -99,7 +99,7 @@ const geoCache: GeoCache = {
 
 const activeAggLoads: Record<string, Promise<CachedAggEntry>> = {};
 const activePointsLoads: Record<string, Promise<CachedPointsEntry>> = {};
-const DEFAULT_DATA_REPO_URL = "https://raw.githubusercontent.com/caucasusoffline/maptest/main/";
+const DEFAULT_DATA_REPO_URL = "https://raw.githubusercontent.com/caucasusoffline/intprotestmap/main/";
 
 function resolveRepoBaseUrl(): string {
   const configured = import.meta.env.VITE_DATA_REPO_URL;
