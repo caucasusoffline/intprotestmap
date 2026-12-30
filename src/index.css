@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Noto Sans Georgian", ui-sans-serif, system-ui, sans-serif;
+  --color-dark: #0f172a;
+  --color-card: rgba(30, 41, 59, 0.85);
+  --color-primary: #14b8a6;
+}
+
+body, html {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background-color: #0f172a;
+  color: white;
+}
+
+#root {
+  height: 100%;
+}
+
+/* Leaflet overrides */
+.leaflet-container {
+  background: #0f172a !important;
+  font-family: inherit;
+}
+
+.leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(92%) saturate(45%);
+}
+
+.leaflet-popup-content-wrapper {
+  background: rgba(30, 41, 59, 0.95);
+  color: white;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.1);
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);
+}
+
+.leaflet-popup-tip {
+  background: rgba(30, 41, 59, 0.95);
+}
+
+.leaflet-popup-content {
+  margin: 10px 14px;
+}
+
+.ookla-point-tooltip.leaflet-tooltip {
+  background: rgba(15, 23, 42, 0.95);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 6px 9px;
+  box-shadow: 0 8px 20px -4px rgba(0, 0, 0, 0.55);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.ookla-point-tooltip.leaflet-tooltip-top::before {
+  border-top-color: rgba(15, 23, 42, 0.95);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #64748b; }
+
+/* Align Leaflet zoom control symmetrically with the bottom-right legend */
+.leaflet-bottom.leaflet-left {
+  bottom: 16px;
+  left: 16px;
+}
+
+@media (max-width: 767px) {
+  .leaflet-bottom.leaflet-left {
+    bottom: 12px;
+    left: 8px;
+    margin-bottom: 0;
+  }
+}
+
+
+.hide-scrollbar::-webkit-scrollbar { display: none; }
+.hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
