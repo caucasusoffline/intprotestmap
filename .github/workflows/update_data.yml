@@ -1,0 +1,427 @@
+name: Update Ookla Data
+
+on:
+  schedule:
+    # Ookla მონაცემები ჩვეულებრივ კვარტლის დაწყებიდან 2-6 კვირაში ქვეყნდება.
+    # ვამოწმებთ კვირაში ერთხელ გამოქვეყნების თვეებში და მომდევნო თვის დასაწყისში.
+    - cron: '0 3 15,22,29 1,4,7,10 *'
+    - cron: '0 3 5,12 2,5,8,11 *'
+  workflow_dispatch:
+    inputs:
+      year:
+        description: 'წელი (2019+). ცარიელი - ყველა/უახლესი მონაცემებისთვის'
+        required: false
+        type: string
+      quarter:
+        description: 'კვარტალი (1, 2, 3 ან 4). ცარიელი - ყველა/უახლესი მონაცემებისთვის'
+        required: false
+        type: string
+      force:
+        description: 'არსებული ვალიდური ფაილების თავიდან გენერირება (მაგ. მეთოდოლოგიის განახლებისას)'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'მხოლოდ შემოწმება — commit და push არ შესრულდება'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ookla-data-update
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PYTHONUNBUFFERED: '1'
+      ISSUE_LABEL: ookla-update-failure
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Verify required repository files
+        run: |
+          missing=0
+          for f in fetch_ookla_georgia.py requirements.txt; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing required file: $f"
+              missing=1
+            fi
+          done
+          if [ ! -s "municipality.geojson" ] && [ ! -s "municipality (1).geojson" ]; then
+            echo "::error::Missing boundary file: municipality.geojson"
+            missing=1
+          fi
+          if [ ! -s "src/muni_mapping.json" ] && [ ! -s "muni_mapping.json" ]; then
+            echo "::error::Missing mapping file: src/muni_mapping.json (or muni_mapping.json)"
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          YEAR_INPUT: ${{ github.event.inputs.year }}
+          QUARTER_INPUT: ${{ github.event.inputs.quarter }}
+        run: |
+          year="$YEAR_INPUT"
+          quarter="$QUARTER_INPUT"
+          if [ -n "$year" ] && [ -z "$quarter" ]; then
+            echo "::error::თუ 'year' მითითებულია, 'quarter'-იც სავალდებულოა."
+            exit 1
+          fi
+          if [ -z "$year" ] && [ -n "$quarter" ]; then
+            echo "::error::თუ 'quarter' მითითებულია, 'year'-იც სავალდებულოა."
+            exit 1
+          fi
+          if [ -n "$year" ] && ! echo "$year" | grep -qE '^(2019|20[2-9][0-9])$'; then
+            echo "::error::'year' უნდა იყოს 2019-დან 2099-მდე (Ookla Open Data 2019 Q1-დან იწყება)."
+            exit 1
+          fi
+          if [ -n "$quarter" ] && ! echo "$quarter" | grep -qE '^[1-4]$'; then
+            echo "::error::'quarter' უნდა იყოს 1-დან 4-მდე."
+            exit 1
+          fi
+
+      - name: Syntax check extractor
+        run: python -m py_compile fetch_ookla_georgia.py
+
+      - name: Run extractor
+        env:
+          YEAR: ${{ github.event.inputs.year }}
+          QUARTER: ${{ github.event.inputs.quarter }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          args=()
+          if [ -n "$YEAR" ] && [ -n "$QUARTER" ]; then
+            args+=(--year "$YEAR" --quarter "$QUARTER")
+          fi
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python fetch_ookla_georgia.py "${args[@]}"
+
+      - name: Validate generated data & methodology consistency
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          import pathlib
+          import sys
+
+          MIN_LON, MIN_LAT, MAX_LON, MAX_LAT = 39.5, 40.9, 47.0, 43.7
+          NATIONAL_KEY = "საქართველო"
+          MAX_FILE_BYTES = 50 * 1024 * 1024
+
+          def reject_nan(token: str) -> None:
+              raise ValueError(f"Invalid JSON numeric constant: {token}")
+
+          def is_finite_num(value: object) -> bool:
+              return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+          def load_strict(path: pathlib.Path):
+              if not path.exists() or path.stat().st_size == 0:
+                  raise ValueError(f"Missing or empty file: {path}")
+              size = path.stat().st_size
+              if size > MAX_FILE_BYTES:
+                  raise ValueError(f"File exceeds 50MB GitHub limit threshold: {path} ({size / 1e6:.1f} MB)")
+              with path.open("r", encoding="utf-8") as f:
+                  return json.load(f, parse_constant=reject_nan)
+
+          data_dir = pathlib.Path("data")
+          errors: list[str] = []
+
+          # Ensure no leftover temp files exist
+          tmp_files = list(data_dir.glob("*.tmp"))
+          if tmp_files:
+              errors.append(f"Leftover temp files found: {[p.name for p in tmp_files]}")
+
+          # Validate metadata.json
+          meta = {}
+          try:
+              meta = load_strict(data_dir / "metadata.json")
+              if not isinstance(meta, dict):
+                  raise ValueError("metadata.json must be an object")
+              for key in ("mobile", "fixed"):
+                  if not isinstance(meta.get(key), list):
+                      raise ValueError(f"metadata.json missing list key '{key}'")
+              if not isinstance(meta.get("periods_info"), dict):
+                  raise ValueError("metadata.json missing object key 'periods_info'")
+              if not isinstance(meta.get("generated_at"), str) or not meta["generated_at"].strip():
+                  raise ValueError("metadata.json missing 'generated_at'")
+              methodology = meta.get("methodology")
+              period_schema = meta.get("period_schema")
+              if not isinstance(methodology, dict):
+                  raise ValueError("metadata.json missing methodology block")
+              schema_ver = methodology.get("schema_version")
+              if isinstance(schema_ver, bool) or schema_ver not in (1, 2):
+                  raise ValueError(f"metadata.json invalid methodology.schema_version: {schema_ver}")
+              if period_schema is not None:
+                  if not isinstance(period_schema, dict):
+                      raise ValueError("metadata.json period_schema must be an object")
+                  for net in ("mobile", "fixed"):
+                      ps_net = period_schema.get(net)
+                      if not isinstance(ps_net, dict):
+                          raise ValueError(f"metadata.json period_schema missing object key '{net}'")
+                      for pid_k, ver_v in ps_net.items():
+                          if isinstance(ver_v, bool) or ver_v not in (1, 2):
+                              raise ValueError(f"metadata.json period_schema[{net}][{pid_k}] invalid version: {ver_v}")
+              if schema_ver == 1:
+                  if not isinstance(period_schema, dict):
+                      raise ValueError("metadata.json schema_version=1 without period_schema tracking")
+                  print(
+                      "::warning::metadata.json is partially upgraded (schema_version=1); "
+                      "committing period_schema progress for follow-up runs",
+                      file=sys.stderr,
+                  )
+          except Exception as exc:
+              errors.append(str(exc))
+
+          # Cross-check metadata periods against agg, geojson, and trends
+          for net in ("mobile", "fixed"):
+              periods = meta.get(net, []) if isinstance(meta, dict) else []
+              periods_info = meta.get("periods_info", {}) if isinstance(meta, dict) else {}
+
+              for pid in periods:
+                  if pid not in periods_info:
+                      errors.append(f"metadata.json periods_info missing '{pid}'")
+                  agg_file = data_dir / f"georgia_{net}_{pid}_agg.json"
+                  geo_file = data_dir / f"georgia_{net}_{pid}.geojson"
+                  if not agg_file.exists():
+                      errors.append(f"Missing agg file for listed period: {agg_file.name}")
+                  if not geo_file.exists():
+                      errors.append(f"Missing geojson file for listed period: {geo_file.name}")
+
+              if periods:
+                  try:
+                      trend = load_strict(data_dir / f"trend_{net}.json")
+                      if not isinstance(trend, dict):
+                          raise ValueError(f"trend_{net}.json must be an object")
+                      national = trend.get("national")
+                      municipalities = trend.get("municipalities")
+                      if not isinstance(national, list) or not isinstance(municipalities, dict):
+                          raise ValueError(f"trend_{net}.json invalid structure")
+                      prev_ts = None
+                      for entry in national:
+                          if not isinstance(entry, dict):
+                              raise ValueError(f"trend_{net}.json national entry must be an object")
+                          ts = entry.get("timestamp")
+                          if not is_finite_num(ts) or (prev_ts is not None and ts <= prev_ts):
+                              raise ValueError(f"trend_{net}.json non-increasing or invalid timestamp: {ts}")
+                          prev_ts = ts
+                          if "reliable" in entry and not isinstance(entry["reliable"], bool):
+                              raise ValueError(f"trend_{net}.json national reliable must be boolean")
+                      national_quarters = {
+                          str(entry.get("quarter", "")).replace(" ", "_")
+                          for entry in national
+                          if isinstance(entry, dict)
+                      }
+                      missing_in_trend = [pid for pid in periods if pid not in national_quarters]
+                      if missing_in_trend:
+                          raise ValueError(
+                              f"trend_{net}.json missing listed periods: {missing_in_trend}"
+                          )
+                      for muni_name, series in municipalities.items():
+                          if not isinstance(series, list) or len(series) != len(national):
+                              raise ValueError(
+                                  f"trend_{net}.json[{muni_name}] length mismatch with national"
+                              )
+                          for entry in series:
+                              if isinstance(entry, dict) and "reliable" in entry and not isinstance(entry["reliable"], bool):
+                                  raise ValueError(f"trend_{net}.json[{muni_name}] reliable must be boolean")
+                  except Exception as exc:
+                      errors.append(str(exc))
+
+          # Validate all agg JSON files (including no double-counting check)
+          agg_files = sorted(data_dir.glob("georgia_*_*_agg.json"))
+          for agg_path in agg_files:
+              try:
+                  agg = load_strict(agg_path)
+                  if not isinstance(agg, dict) or not agg:
+                      raise ValueError(f"{agg_path.name} must be a non-empty object")
+                  nat = agg.get(NATIONAL_KEY)
+                  if not isinstance(nat, dict):
+                      raise ValueError(f"{agg_path.name} missing '{NATIONAL_KEY}' summary entry")
+                  nat_tests = nat.get("tests")
+                  if not is_finite_num(nat_tests) or nat_tests <= 0:
+                      raise ValueError(f"{agg_path.name} invalid national tests: {nat_tests}")
+
+                  muni_tests_sum = 0
+                  for name, stats in agg.items():
+                      if not isinstance(stats, dict):
+                          raise ValueError(f"{agg_path.name}[{name}] must be an object")
+                      for num_key in ("download", "upload", "ping", "lat_down_ms", "lat_up_ms"):
+                          val = stats.get(num_key)
+                          if val is not None and (not is_finite_num(val) or val < 0):
+                              raise ValueError(f"{agg_path.name}[{name}].{num_key} invalid: {val}")
+                      if "devices" in stats:
+                          dev = stats.get("devices")
+                          if not is_finite_num(dev) or dev < 0:
+                              raise ValueError(f"{agg_path.name}[{name}].devices invalid: {dev}")
+                      if "reliable" in stats and not isinstance(stats["reliable"], bool):
+                          raise ValueError(f"{agg_path.name}[{name}].reliable must be boolean")
+                      if name != NATIONAL_KEY:
+                          t = stats.get("tests")
+                          if not is_finite_num(t) or t < 0:
+                              raise ValueError(f"{agg_path.name}[{name}].tests invalid: {t}")
+                          muni_tests_sum += int(t)
+
+                  if muni_tests_sum != int(nat_tests):
+                      raise ValueError(
+                          f"{agg_path.name} tests mismatch: sum(munis)={muni_tests_sum} != national={int(nat_tests)}"
+                      )
+              except Exception as exc:
+                  errors.append(str(exc))
+
+          # Validate all GeoJSON point files, pairing & bbox bounds
+          geo_files = sorted(data_dir.glob("georgia_*_*.geojson"))
+          for agg_path in agg_files:
+              expected_geo = data_dir / f"{agg_path.stem.removesuffix('_agg')}.geojson"
+              if not expected_geo.exists():
+                  errors.append(f"Orphan agg file without paired GeoJSON: {agg_path.name}")
+          for geo_path in geo_files:
+              expected_agg = data_dir / f"{geo_path.stem}_agg.json"
+              if not expected_agg.exists():
+                  errors.append(f"Orphan GeoJSON file without paired agg JSON: {geo_path.name}")
+              try:
+                  fc = load_strict(geo_path)
+                  if not isinstance(fc, dict) or fc.get("type") != "FeatureCollection":
+                      raise ValueError(f"{geo_path.name} must be a FeatureCollection")
+                  features = fc.get("features")
+                  if not isinstance(features, list) or len(features) == 0:
+                      raise ValueError(f"{geo_path.name} has empty or invalid features list")
+                  for idx, feat in enumerate(features):
+                      geom = feat.get("geometry") if isinstance(feat, dict) else None
+                      coords = geom.get("coordinates") if isinstance(geom, dict) else None
+                      if (
+                          not isinstance(coords, list)
+                          or len(coords) < 2
+                          or not is_finite_num(coords[0])
+                          or not is_finite_num(coords[1])
+                      ):
+                          raise ValueError(f"{geo_path.name} feature #{idx} invalid coordinates")
+                      lon, lat = float(coords[0]), float(coords[1])
+                      if not (MIN_LON - 0.1 <= lon <= MAX_LON + 0.1 and MIN_LAT - 0.1 <= lat <= MAX_LAT + 0.1):
+                          raise ValueError(f"{geo_path.name} feature #{idx} out of Georgia bbox: ({lon}, {lat})")
+              except Exception as exc:
+                  errors.append(str(exc))
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+
+          total_bytes = sum(p.stat().st_size for p in data_dir.rglob("*") if p.is_file())
+          mobile_list = meta.get("mobile", [])
+          fixed_list = meta.get("fixed", [])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("### Ookla Data Update Summary\n")
+                  sf.write(f"- **Mobile periods:** {len(mobile_list)} (latest: `{mobile_list[0] if mobile_list else '—'}`)\n")
+                  sf.write(f"- **Fixed periods:** {len(fixed_list)} (latest: `{fixed_list[0] if fixed_list else '—'}`)\n")
+                  sf.write(f"- **Total `data/` size:** {total_bytes / (1024 * 1024):.2f} MB\n")
+                  sf.write(f"- **Methodology schema:** v{meta.get('methodology', {}).get('schema_version', '?')}\n")
+
+          print(f"Validated {len(agg_files)} agg files and {len(geo_files)} GeoJSON files OK")
+          PY
+
+      - name: Commit and push
+        id: git_push
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run mode — commit/push გამოტოვებულია."
+            git status --short data/
+            echo "status=dry_run" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+
+          git add -A data/
+
+          if git diff --cached --quiet; then
+            echo "ცვლილება არ არის — commit არ დაგჭირდება."
+            echo "status=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_count=$(git diff --cached --name-only | wc -l)
+          git commit -m "Auto-update Georgia Ookla data ($(date -u +'%Y-%m-%d'))"
+
+          success=false
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "${GITHUB_REF_NAME}" && git push; then
+              success=true
+              break
+            fi
+            echo "Push ჩავარდა, ვცდით თავიდან... ($attempt/3)"
+            git rebase --abort 2>/dev/null || true
+            git fetch --depth=20 origin "${GITHUB_REF_NAME}" || true
+            sleep 5
+          done
+
+          if [ "$success" != true ]; then
+            echo "::error::ვერ მოხერხდა push 3 მცდელობის შემდეგ"
+            exit 1
+          fi
+
+          echo "status=pushed" >> "$GITHUB_OUTPUT"
+          echo "- **Git commit:** pushed ${changed_count} file(s)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: '⚠️ ეროვნული Ookla მონაცემების განახლება ჩავარდა'
+        run: |
+          gh label create "$ISSUE_LABEL" --color "d73a4a" --description "Automated Ookla data update failure" --force 2>/dev/null || true
+          EXISTING_ISSUE=$(gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number // empty')
+
+          if [ -n "$EXISTING_ISSUE" ]; then
+            echo "ღია issue უკვე არსებობს (#$EXISTING_ISSUE). ვამატებ კომენტარს."
+            gh issue comment "$EXISTING_ISSUE" --body "ავტომატური GitHub Action კვლავ ჩავარდა. [ნახეთ ლოგები]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          else
+            gh issue create \
+              --title "$ISSUE_TITLE" \
+              --label "$ISSUE_LABEL" \
+              --body "ავტომატური GitHub Action ჩავარდა კვარტალური მონაცემების ამოღებისას. [ნახეთ ლოგები]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          fi
+
+      - name: Resolve failure issue on recovery
+        if: success() && github.event.inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          EXISTING_ISSUE=$(gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number // empty' 2>/dev/null || true)
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue comment "$EXISTING_ISSUE" --body "✅ განახლება წარმატებით აღდგა. [ნახეთ ლოგები]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            gh issue close "$EXISTING_ISSUE"
+          fi
