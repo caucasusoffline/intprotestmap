@@ -1,1 +1,171 @@
+name: Deploy to GitHub Pages
 
+on:
+  push:
+    branches: ['main']
+    paths-ignore:
+      - '**.md'
+      - '**.py'
+      - '**.ipynb'
+      - 'requirements.txt'
+      - 'data/**'
+      - '.github/workflows/update_data.yml'
+  pull_request:
+    branches: ['main']
+    paths-ignore:
+      - '**.md'
+      - '**.py'
+      - '**.ipynb'
+      - 'requirements.txt'
+      - 'data/**'
+      - '.github/workflows/update_data.yml'
+  workflow_dispatch:
+    inputs:
+      base_path:
+        description: 'Base path override (მაგ. / ან /repo/). ცარიელი - ავტომატური'
+        required: false
+        type: string
+      data_repo_url:
+        description: 'Data repository raw URL override. ცარიელი - ნაგულისხმევი'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Resolve build configuration
+        id: config
+        env:
+          INPUT_BASE_PATH: ${{ github.event.inputs.base_path }}
+          VAR_BASE_PATH: ${{ vars.BASE_PATH }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          GITHUB_REPO: ${{ github.repository }}
+          INPUT_DATA_URL: ${{ github.event.inputs.data_repo_url }}
+          VAR_DATA_URL: ${{ vars.DATA_REPO_URL }}
+        run: |
+          if [ -n "$INPUT_BASE_PATH" ]; then
+            base_path="$INPUT_BASE_PATH"
+          elif [ -n "$VAR_BASE_PATH" ]; then
+            base_path="$VAR_BASE_PATH"
+          else
+            base_path="/${REPO_NAME}/"
+          fi
+          case "$base_path" in
+            */) ;;
+            *) base_path="${base_path}/" ;;
+          esac
+          if ! echo "$base_path" | grep -qE '^(/|\./)[A-Za-z0-9._/-]*$' || echo "$base_path" | grep -qE '(^|/)\.\.(/|$)'; then
+            echo "::error::Invalid base_path format: $base_path"
+            exit 1
+          fi
+
+          if [ -n "$INPUT_DATA_URL" ]; then
+            data_url="$INPUT_DATA_URL"
+          elif [ -n "$VAR_DATA_URL" ]; then
+            data_url="$VAR_DATA_URL"
+          else
+            data_url="https://raw.githubusercontent.com/${GITHUB_REPO}/${DEFAULT_BRANCH}/"
+          fi
+          case "$data_url" in
+            */) ;;
+            *) data_url="${data_url}/" ;;
+          esac
+          if ! echo "$data_url" | grep -qE '^https?://[^[:space:]]+$'; then
+            echo "::error::Invalid data_repo_url (must be http:// or https://): $data_url"
+            exit 1
+          fi
+
+          echo "base_path=${base_path}" >> "$GITHUB_OUTPUT"
+          echo "data_url=${data_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          VITE_BASE_PATH: ${{ steps.config.outputs.base_path }}
+          VITE_DATA_REPO_URL: ${{ steps.config.outputs.data_url }}
+        run: npm run build
+
+      - name: Verify build output
+        env:
+          BASE_PATH: ${{ steps.config.outputs.base_path }}
+          DATA_URL: ${{ steps.config.outputs.data_url }}
+        run: |
+          test -s ./dist/index.html || {
+            echo "::error::Missing or empty dist/index.html"
+            exit 1
+          }
+          test -s ./dist/favicon.svg || {
+            echo "::error::Missing or empty dist/favicon.svg"
+            exit 1
+          }
+          test -d ./dist/assets || {
+            echo "::error::Missing dist/assets directory"
+            exit 1
+          }
+          if [ -d ./dist/assets/aistudio ] && [ -n "$(ls -A ./dist/assets/aistudio 2>/dev/null)" ]; then
+            echo "::error::Unexpected temporary files inside dist/assets/aistudio"
+            exit 1
+          fi
+          total_size=$(du -sh ./dist | cut -f1)
+          js_count=$(find ./dist/assets -maxdepth 1 -name '*.js' | wc -l)
+          css_count=$(find ./dist/assets -maxdepth 1 -name '*.css' | wc -l)
+          if [ "$js_count" -eq 0 ] || [ "$css_count" -eq 0 ]; then
+            echo "::error::Expected at least 1 JS and 1 CSS bundle in dist/assets (found ${js_count} JS, ${css_count} CSS)"
+            exit 1
+          fi
+          {
+            echo "### GitHub Pages Build Summary"
+            echo "- **Base path:** \`${BASE_PATH}\`"
+            echo "- **Data source:** \`${DATA_URL}\`"
+            echo "- **Bundle size:** ${total_size} (${js_count} JS, ${css_count} CSS)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
